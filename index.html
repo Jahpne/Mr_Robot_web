@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VanishMsg</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Syne:wght@400;700;800&display=swap" rel="stylesheet">
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<script>
+  // ✅ YOUR SUPABASE CREDENTIALS (added)
+  const SUPABASE_URL = "https://zopubhwyemkgenvhvoag.supabase.co";
+  const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpvcHViaHd5ZW1rZ2Vudmh2b2FnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYyNjE5NDAsImV4cCI6MjA5MTgzNzk0MH0.FJyuIF1QfwBgYHSYzGSNvjT9NsGSXY8-377s9N5qYpA";
+  
+  const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+  // ── Get or create unique user ID ──
+  let userID = localStorage.getItem('vanish_uid');
+  if (!userID) {
+    userID = 'user_' + Math.random().toString(36).substr(2, 9) + '_' + Date.now();
+    localStorage.setItem('vanish_uid', userID);
+  }
+
+  let rendered = new Set();
+  let burnIntervals = {};
+  let msgCache = {};
+
+  // Initialize room
+  async function initRoom() {
+    // Check if room exists
+    const { data: existing } = await supabase
+      .from('rooms')
+      .select('room_id')
+      .eq('room_id', userID)
+      .single();
+    
+    if (!existing) {
+      await supabase.from('rooms').insert({
+        room_id: userID,
+        user_id: userID,
+        last_msg: Date.now(),
+        has_unread: true
+      });
+    }
+    
+    // Subscribe to realtime messages
+    supabase
+      .channel(`room-${userID}`)
+      .on('postgres_changes', 
+        { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${userID}` },
+        (payload) => handleNewMessage(payload.new)
+      )
+      .on('postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'messages', filter: `room_id=eq.${userID}` },
+        (payload) => handleUpdateMessage(payload.new)
+      )
+      .subscribe();
+    
+    // Load existing messages
+    const { data: messages } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('room_id', userID)
+      .order('sent_at', { ascending: true });
+    
+    if (messages) {
+      messages.forEach(msg => handleNewMessage(msg));
+    }
+  }
+
+  function handleNewMessage(msg) {
+    if (msg.burned) {
+      const el = document.getElementById(`msg-${msg.id}`);
+      if (el && !el.classList.contains('burned')) triggerBurnOut(msg.id);
+      return;
+    }
+    
+    if (rendered.has(msg.id.toString())) return;
+    
+    rendered.add(msg.id.toString());
+    msgCache[msg.id] = msg;
+    renderMessage(msg.id, msg);
+    document.getElementById('chat').scrollTop = 99999;
+  }
+
+  function handleUpdateMessage(msg) {
+    msgCache[msg.id] = msg;
+    if (msg.opened_at && !msg.burned) {
+      const lockEl = document.getElementById(`lock-${msg.id}`);
+      if (lockEl) doReveal(msg.id, msg);
+      const rcpt = document.getElementById(`rcpt-${msg.id}`);
+      if (rcpt && rcpt.textContent === '🔒 Locked') {
+        rcpt.textContent = '🔓 Opened — burning';
+        rcpt.style.color = 'var(--green)';
+      }
+    }
+    if (msg.burned) triggerBurnOut(msg.id);
+  }
+
+  window.sendMessage = async function() {
+    const text = document.getElementById('msg-input').value.trim();
+    if (!text) return;
+    
+    document.getElementById('send-btn').disabled = true;
+    const burnDuration = parseInt(document.getElementById('burn-timer').value);
+    
+    try {
+      const { error } = await supabase.from('messages').insert({
+        room_id: userID,
+        message_text: text,
+        sender: 'user',
+        burn_duration: burnDuration,
+        sent_at: Date.now(),
+        opened_at: null,
+        burned: false
+      });
+      
+      if (error) throw error;
+      
+      await supabase.from('rooms')
+        .update({ last_msg: Date.now(), has_unread: true })
+        .eq('room_id', userID);
+      
+      document.getElementById('msg-input').value = '';
+      document.getElementById('msg-input').style.height = 'auto';
+      document.getElementById('char-count').textContent = '300';
+      showToast('🔒 Sent — locked until admin opens it');
+    } catch(e) {
+      console.error(e);
+      showToast('❌ Failed: ' + e.message);
+    }
+    document.getElementById('send-btn').disabled = false;
+  };
+
+  window.userOpenMessage = async function(id) {
+    const lockEl = document.getElementById(`lock-${id}`);
+    if (!lockEl || lockEl.dataset.opening) return;
+    lockEl.dataset.opening = '1';
+    lockEl.classList.add('unlocking');
+    
+    const { error } = await supabase
+      .from('messages')
+      .update({ opened_at: Date.now() })
+      .eq('id', id);
+    
+    if (!error) {
+      setTimeout(() => doReveal(id, msgCache[id]), 500);
+    }
+  };
+
+  function doReveal(id, msg) {
+    const msgEl = document.getElementById(`msg-${id}`);
+    const lockEl = document.getElementById(`lock-${id}`);
+    if (!lockEl || !msgEl) return;
+    
+    const b = document.createElement('div');
+    b.className = 'bubble revealed';
+    b.id = `bubble-${id}`;
+    b.style.animation = 'revealPop .4s ease';
+    b.innerHTML = esc(msg.message_text);
+    lockEl.replaceWith(b);
+    
+    if (!document.getElementById(`bf-${id}`)) {
+      const w = document.createElement('div');
+      w.innerHTML = burnBarHTML(id, msg);
+      msgEl.appendChild(w.firstElementChild);
+    }
+    if (!burnIntervals[id]) startBurn(id, msg);
+  }
+
+  function renderMessage(id, msg) {
+    const chat = document.getElementById('chat');
+    const isMine = msg.sender === 'user';
+    const div = document.createElement('div');
+    div.className = `message ${isMine ? 'sent' : 'received'}`;
+    div.id = `msg-${id}`;
+    const time = msg.sent_at ? new Date(msg.sent_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
+
+    if (!isMine && !msg.opened_at) {
+      div.innerHTML = `
+        <div class="locked-bubble" id="lock-${id}" onclick="userOpenMessage('${id}')">
+          <div class="lock-emoji">🔒</div>
+          <div class="lock-label">Tap to reveal</div>
+          <div class="lock-sub">Burns after opening</div>
+        </div>
+        <div class="meta">Admin · ${time}</div>`;
+    } else if (!isMine && msg.opened_at) {
+      div.innerHTML = `
+        <div class="bubble revealed" id="bubble-${id}">${esc(msg.message_text)}</div>
+        <div class="meta">Admin · ${time}</div>
+        ${burnBarHTML(id, msg)}`;
+      if (!burnIntervals[id]) startBurn(id, msg);
+    } else {
+      div.innerHTML = `
+        <div class="bubble sent-bubble" id="bubble-${id}">${esc(msg.message_text)}</div>
+        <div class="meta">You · ${time}</div>
+        <div class="receipt" id="rcpt-${id}">${msg.opened_at ? '🔓 Opened — burning' : '🔒 Locked'}</div>`;
+      if (msg.opened_at && !burnIntervals[id]) startBurn(id, msg);
+    }
+    chat.appendChild(div);
+    document.getElementById('empty-state').style.display = 'none';
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function burnBarHTML(id, msg) {
+    const elapsed = msg.opened_at ? (Date.now() - msg.opened_at) : 0;
+    const pct = Math.max(0, 100 - (elapsed / (msg.burn_duration * 1000)) * 100);
+    const sec = Math.ceil(Math.max(0, msg.burn_duration - elapsed / 1000));
+    return `<div class="burn-bar-wrap"><span>🔥</span><div class="burn-track"><div class="burn-fill" id="bf-${id}" style="width:${pct}%"></div></div><span class="burn-time" id="bt-${id}">${sec}s</span></div>`;
+  }
+
+  function startBurn(id, msg) {
+    if (burnIntervals[id]) return;
+    const totalMs = msg.burn_duration * 1000;
+    burnIntervals[id] = setInterval(async () => {
+      const elapsed = Date.now() - msg.opened_at;
+      const remaining = Math.max(0, totalMs - elapsed);
+      const pct = (remaining / totalMs) * 100;
+      const fill = document.getElementById(`bf-${id}`);
+      const time = document.getElementById(`bt-${id}`);
+      const rcpt = document.getElementById(`rcpt-${id}`);
+      
+      if (fill) fill.style.width = pct + '%';
+      if (time) time.textContent = Math.ceil(remaining / 1000) + 's';
+      if (rcpt && rcpt.textContent !== '🔒 Locked') {
+        rcpt.textContent = `🔓 Burning — ${Math.ceil(remaining/1000)}s`;
+      }
+      
+      const el = document.getElementById(`msg-${id}`);
+      if (pct < 30 && el) el.classList.add('burning');
+      
+      if (remaining <= 0) {
+        clearInterval(burnIntervals[id]);
+        await supabase.from('messages').update({ burned: true }).eq('id', id);
+        triggerBurnOut(id);
+      }
+    }, 100);
+  }
+
+  function triggerBurnOut(id) {
+    clearInterval(burnIntervals[id]);
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) return;
+    el.classList.remove('burning');
+    el.classList.add('burned');
+    setTimeout(() => el?.remove(), 700);
+  }
+
+  function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg; t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2500);
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const shortId = userID.split('_')[1]?.toUpperCase() || '???';
+    document.getElementById('uid').textContent = 'ID: ' + shortId;
+    initRoom();
+
+    const inp = document.getElementById('msg-input');
+    inp.addEventListener('input', () => {
+      inp.style.height = 'auto';
+      inp.style.height = Math.min(inp.scrollHeight, 120) + 'px';
+      document.getElementById('char-count').textContent = 300 - inp.value.length;
+    });
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } });
+  });
+</script>
+
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#060608;--surf:#0f0f16;--surf2:#17171f;--border:#252530;--accent:#ff3c5f;--accent2:#ff8c42;--text:#eaeaf5;--muted:#52526e;--green:#3dffa0;--gold:#ffd700}
+body{background:var(--bg);color:var(--text);font-family:'Space Mono',monospace;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+.app{width:100%;max-width:460px;display:flex;flex-direction:column}
+.hdr{background:var(--surf);border:1px solid var(--border);border-bottom:none;border-radius:14px 14px 0 0;padding:14px 20px;display:flex;align-items:center;justify-content:space-between}
+.logo{font-family:'Syne',sans-serif;font-weight:800;font-size:17px}.logo em{color:var(--accent);font-style:normal}
+.hdr-right{display:flex;flex-direction:column;align-items:flex-end;gap:3px}
+.online{display:flex;align-items:center;gap:7px;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:1px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(61,255,160,.4)}50%{box-shadow:0 0 0 5px rgba(61,255,160,0)}}
+#uid{font-size:9px;color:var(--muted);letter-spacing:1px}
+#chat{background:var(--surf);border:1px solid var(--border);height:400px;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:14px;scroll-behavior:smooth}
+#chat::-webkit-scrollbar{width:3px}#chat::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px}
+#empty-state{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:11px;text-align:center}
+.message{display:flex;flex-direction:column;gap:5px;animation:slideIn .25s ease}
+@keyframes slideIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+.sent{align-items:flex-end}.received{align-items:flex-start}
+.bubble{max-width:78%;padding:10px 14px;border-radius:12px;font-size:13px;line-height:1.5;word-break:break-word}
+.sent-bubble{background:var(--accent);color:#fff;border-bottom-right-radius:3px}
+.bubble.revealed{background:var(--surf2);border:1px solid var(--green);border-bottom-left-radius:3px;box-shadow:0 0 14px rgba(61,255,160,0.12)}
+.locked-bubble{max-width:78%;background:var(--surf2);border:1.5px solid var(--gold);border-radius:12px;border-bottom-left-radius:3px;padding:16px 22px;display:flex;flex-direction:column;align-items:center;gap:5px;cursor:pointer;transition:all .2s;position:relative;overflow:hidden;box-shadow:0 0 24px rgba(255,215,0,0.08)}
+.locked-bubble:hover{border-color:var(--accent2);transform:translateY(-2px)}
+.locked-bubble:active{transform:scale(0.97)}
+.lock-emoji{font-size:30px;animation:lockFloat 2.5s ease-in-out infinite}
+@keyframes lockFloat{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-4px) scale(1.05)}}
+.lock-label{font-family:'Syne',sans-serif;font-weight:700;font-size:12px;color:var(--gold);text-transform:uppercase;letter-spacing:1.5px}
+.lock-sub{font-size:9px;color:var(--muted);text-align:center}
+.locked-bubble.unlocking{animation:unlockAnim .5s ease forwards;pointer-events:none}
+@keyframes unlockAnim{0%{transform:scale(1);opacity:1}100%{transform:scale(0.7);opacity:0;filter:blur(6px)}}
+@keyframes revealPop{0%{transform:scale(0.75);opacity:0}70%{transform:scale(1.03)}100%{transform:scale(1);opacity:1}}
+.meta{font-size:10px;color:var(--muted);padding:0 3px}.receipt{font-size:10px;color:var(--muted);padding:0 3px}
+.burn-bar-wrap{display:flex;align-items:center;gap:6px;max-width:78%;width:100%;font-size:11px}
+.burn-track{flex:1;height:3px;background:var(--border);border-radius:2px;overflow:hidden}
+.burn-fill{height:100%;background:linear-gradient(90deg,var(--green),var(--accent2),var(--accent));transition:width .1s linear}
+.burn-time{font-size:10px;color:var(--muted);min-width:24px}
+.message.burning .bubble{animation:shake .15s infinite!important}
+@keyframes shake{0%,100%{transform:translateX(0)}33%{transform:translateX(-2px)}66%{transform:translateX(2px)}}
+.message.burned{animation:burnOut .7s forwards;pointer-events:none}
+@keyframes burnOut{0%{opacity:1;transform:scale(1)}60%{opacity:.2;transform:scale(.93)}100%{opacity:0;transform:scale(.8);max-height:0;margin:0;padding:0}}
+.input-area{background:var(--surf);border:1px solid var(--border);border-top:none;padding:14px 16px;display:flex;flex-direction:column;gap:10px;border-radius:0 0 14px 14px}
+.timer-row{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted)}
+.timer-row label{text-transform:uppercase;letter-spacing:.8px}
+select{flex:1;background:var(--surf2);border:1px solid var(--border);color:var(--text);font-family:'Space Mono',monospace;font-size:11px;padding:5px 8px;border-radius:7px;outline:none}
+select:focus{border-color:var(--accent)}
+.input-row{display:flex;gap:10px;align-items:flex-end}
+textarea{flex:1;background:var(--surf2);border:1px solid var(--border);color:var(--text);font-family:'Space Mono',monospace;font-size:13px;padding:11px 13px;border-radius:9px;outline:none;resize:none;min-height:44px}
+textarea:focus{border-color:var(--accent)}
+.send-btn{background:var(--accent);color:#fff;border:none;width:44px;height:44px;border-radius:9px;cursor:pointer;font-size:20px;display:flex;align-items:center;justify-content:center}
+.send-btn:hover{background:#e02248}.send-btn:disabled{background:var(--border);cursor:not-allowed}
+.ftr{background:var(--surf);border:1px solid var(--border);border-top:none;border-radius:0 0 14px 14px;padding:10px 18px;display:flex;justify-content:space-between}
+.ftr-note{font-size:10px;color:var(--muted)}#char-count{font-size:10px;color:var(--muted)}
+.toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(16px);background:var(--surf2);border:1px solid var(--border);color:var(--text);font-size:12px;padding:10px 20px;border-radius:20px;opacity:0;transition:all .3s;z-index:9999}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="hdr">
+    <div class="logo">Vanish<em>Msg</em></div>
+    <div class="hdr-right">
+      <div class="online"><div class="dot"></div>Admin Online</div>
+      <div id="uid"></div>
+    </div>
+  </div>
+  <div id="chat">
+    <div id="empty-state">
+      <div style="font-size:42px">🔒</div>
+      <div>Messages arrive locked.</div>
+      <div style="font-size:10px">Tap the lock to reveal — then it burns 🔥</div>
+    </div>
+  </div>
+  <div class="input-area">
+    <div class="timer-row">
+      <label>⏳ Burns in</label>
+      <select id="burn-timer">
+        <option value="5" selected>5 seconds</option>
+        <option value="10">10 seconds</option>
+        <option value="20">20 seconds</option>
+        <option value="30">30 seconds</option>
+        <option value="60">1 minute</option>
+      </select>
+    </div>
+    <div class="input-row">
+      <textarea id="msg-input" placeholder="Type a message… arrives locked 🔒" rows="1" maxlength="300"></textarea>
+      <button class="send-btn" id="send-btn" onclick="sendMessage()">↑</button>
+    </div>
+  </div>
+  <div class="ftr">
+    <div class="ftr-note">🔒 Locked until opened · burns after reading</div>
+    <div id="char-count">300</div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+</body>
+</html>
