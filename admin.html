@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VanishMsg — Admin</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Syne:wght@400;700;800&display=swap" rel="stylesheet">
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<script>
+  // ✅ YOUR SUPABASE CREDENTIALS (added)
+  const SUPABASE_URL = "https://zopubhwyemkgenvhvoag.supabase.co";
+  const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpvcHViaHd5ZW1rZ2Vudmh2b2FnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYyNjE5NDAsImV4cCI6MjA5MTgzNzk0MH0.FJyuIF1QfwBgYHSYzGSNvjT9NsGSXY8-377s9N5qYpA";
+  
+  const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+  let activeRoom = null;
+  let roomListeners = {};
+  let rendered = {};
+  let burnIntervals = {};
+  let msgCache = {};
+  let rooms = {};
+
+  // Check auth state
+  async function checkAuth() {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session) {
+      document.getElementById('login-panel').style.display = 'none';
+      document.getElementById('admin-panel').style.display = 'flex';
+      document.getElementById('admin-email').textContent = session.user.email;
+      listenRooms();
+    } else {
+      document.getElementById('login-panel').style.display = 'flex';
+      document.getElementById('admin-panel').style.display = 'none';
+    }
+  }
+
+  window.doLogin = async function() {
+    const email = document.getElementById('email').value.trim();
+    const pass = document.getElementById('pass').value;
+    const errEl = document.getElementById('login-err');
+    errEl.textContent = '';
+    
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email,
+      password: pass
+    });
+    
+    if (error) {
+      errEl.textContent = '✗ ' + error.message;
+    } else {
+      checkAuth();
+    }
+  };
+
+  window.doLogout = async function() {
+    await supabase.auth.signOut();
+    activeRoom = null; rooms = {}; rendered = {}; burnIntervals = {};
+    checkAuth();
+  };
+
+  // Listen to all rooms
+  async function listenRooms() {
+    // Subscribe to rooms changes
+    supabase
+      .channel('rooms-channel')
+      .on('postgres_changes', 
+        { event: '*', schema: 'public', table: 'rooms' },
+        () => fetchRooms()
+      )
+      .subscribe();
+    
+    fetchRooms();
+  }
+
+  async function fetchRooms() {
+    const { data } = await supabase
+      .from('rooms')
+      .select('*')
+      .order('last_msg', { ascending: false });
+    
+    if (data) {
+      rooms = {};
+      data.forEach(room => { rooms[room.room_id] = room; });
+      renderSidebar(data);
+      if (!activeRoom && data.length > 0) {
+        openRoom(data[0].room_id);
+      }
+    }
+  }
+
+  function renderSidebar(data) {
+    const list = document.getElementById('room-list');
+    const noRooms = document.getElementById('no-rooms');
+    
+    if (!data || !data.length) {
+      list.innerHTML = '';
+      noRooms.style.display = 'flex';
+      return;
+    }
+    noRooms.style.display = 'none';
+
+    list.innerHTML = data.map(room => {
+      const shortId = room.room_id.split('_')[1]?.toUpperCase() || room.room_id.substr(0, 6).toUpperCase();
+      const isActive = activeRoom === room.room_id;
+      const lastTime = room.last_msg ? new Date(room.last_msg).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
+
+      return `
+        <div class="room-item ${isActive ? 'active' : ''}" onclick="openRoom('${room.room_id}')">
+          <div class="room-avatar">${shortId.charAt(0)}</div>
+          <div class="room-info">
+            <div class="room-name">User ${shortId}</div>
+            <div class="room-time">${lastTime}</div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  window.openRoom = async function(roomId) {
+    activeRoom = roomId;
+
+    document.querySelectorAll('.room-item').forEach(el => el.classList.remove('active'));
+    const roomEl = document.querySelector(`[onclick="openRoom('${roomId}')"]`);
+    if (roomEl) roomEl.classList.add('active');
+
+    document.getElementById('no-chat-selected').style.display = 'none';
+    document.getElementById('chat-area').style.display = 'flex';
+
+    const shortId = roomId.split('_')[1]?.toUpperCase() || '???';
+    document.getElementById('chat-room-name').textContent = 'User ' + shortId;
+
+    const chat = document.getElementById('chat');
+    chat.innerHTML = '';
+    rendered[roomId] = new Set();
+
+    // Subscribe to messages in this room
+    if (roomListeners[roomId]) {
+      supabase.removeChannel(roomListeners[roomId]);
+    }
+    
+    roomListeners[roomId] = supabase
+      .channel(`room-${roomId}`)
+      .on('postgres_changes', 
+        { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
+        (payload) => handleNewMessage(roomId, payload.new)
+      )
+      .on('postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
+        (payload) => handleUpdateMessage(roomId, payload.new)
+      )
+      .subscribe();
+    
+    // Load existing messages
+    const { data: messages } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('room_id', roomId)
+      .order('sent_at', { ascending: true });
+    
+    if (messages) {
+      messages.forEach(msg => handleNewMessage(roomId, msg));
+    }
+  };
+
+  function handleNewMessage(roomId, msg) {
+    if (msg.burned) return;
+    
+    if (rendered[roomId]?.has(msg.id.toString())) return;
+    
+    rendered[roomId].add(msg.id.toString());
+    msgCache[`${roomId}_${msg.id}`] = msg;
+    renderMessage(roomId, msg.id, msg);
+    
+    const chat = document.getElementById('chat');
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function handleUpdateMessage(roomId, msg) {
+    msgCache[`${roomId}_${msg.id}`] = msg;
+    if (msg.opened_at && !msg.burned && activeRoom === roomId) {
+      const lockEl = document.getElementById(`lock-${msg.id}`);
+      if (lockEl) doReveal(msg.id, msg);
+    }
+    if (msg.burned) triggerBurnOut(msg.id);
+  }
+
+  function renderMessage(roomId, id, msg) {
+    const chat = document.getElementById('chat');
+    const isUser = msg.sender === 'user';
+    const div = document.createElement('div');
+    div.className = `message ${isUser ? 'received' : 'sent'}`;
+    div.id = `msg-${id}`;
+    const time = msg.sent_at ? new Date(msg.sent_at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
+
+    if (isUser && !msg.opened_at) {
+      div.innerHTML = `
+        <div class="locked-bubble" id="lock-${id}" onclick="adminOpenMessage('${id}', '${roomId}')">
+          <div class="lock-emoji">🔒</div>
+          <div class="lock-label">Tap to read</div>
+          <div class="lock-sub">Burns after you open it</div>
+        </div>
+        <div class="meta">👤 User · ${time}</div>`;
+    } else if (isUser && msg.opened_at) {
+      div.innerHTML = `
+        <div class="bubble revealed" id="bubble-${id}">${esc(msg.message_text)}</div>
+        <div class="meta">👤 User · ${time}</div>
+        ${burnBarHTML(id, msg)}`;
+      if (!burnIntervals[id]) startBurn(id, msg);
+    } else {
+      div.innerHTML = `
+        <div class="bubble sent-bubble" id="bubble-${id}">${esc(msg.message_text)}</div>
+        <div class="meta">🔐 You · ${time}</div>`;
+    }
+
+    chat.appendChild(div);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  window.adminOpenMessage = async function(id, roomId) {
+    const lockEl = document.getElementById(`lock-${id}`);
+    if (!lockEl || lockEl.dataset.opening) return;
+    lockEl.dataset.opening = '1';
+    lockEl.classList.add('unlocking');
+    
+    await supabase
+      .from('messages')
+      .update({ opened_at: Date.now() })
+      .eq('id', id);
+    
+    setTimeout(() => doReveal(id, msgCache[`${roomId}_${id}`]), 500);
+  };
+
+  function doReveal(id, msg) {
+    const msgEl = document.getElementById(`msg-${id}`);
+    const lockEl = document.getElementById(`lock-${id}`);
+    if (!lockEl || !msgEl) return;
+    const b = document.createElement('div');
+    b.className = 'bubble revealed'; b.id = `bubble-${id}`;
+    b.style.animation = 'revealPop .4s ease';
+    b.innerHTML = esc(msg.message_text);
+    lockEl.replaceWith(b);
+    if (!document.getElementById(`bf-${id}`)) {
+      const w = document.createElement('div');
+      w.innerHTML = burnBarHTML(id, msg);
+      msgEl.appendChild(w.firstElementChild);
+    }
+    if (!burnIntervals[id]) startBurn(id, msg);
+  }
+
+  function burnBarHTML(id, msg) {
+    const elapsed = msg.opened_at ? (Date.now() - msg.opened_at) : 0;
+    const pct = Math.max(0, 100 - (elapsed / (msg.burn_duration * 1000)) * 100);
+    const sec = Math.ceil(Math.max(0, msg.burn_duration - elapsed / 1000));
+    return `<div class="burn-bar-wrap"><span>🔥</span><div class="burn-track"><div class="burn-fill" id="bf-${id}" style="width:${pct}%"></div></div><span class="burn-time" id="bt-${id}">${sec}s</span></div>`;
+  }
+
+  function startBurn(id, msg) {
+    if (burnIntervals[id]) return;
+    const totalMs = msg.burn_duration * 1000;
+    burnIntervals[id] = setInterval(async () => {
+      const elapsed = Date.now() - msg.opened_at;
+      const remaining = Math.max(0, totalMs - elapsed);
+      const pct = (remaining / totalMs) * 100;
+      const fill = document.getElementById(`bf-${id}`);
+      const time = document.getElementById(`bt-${id}`);
+      if (fill) fill.style.width = pct + '%';
+      if (time) time.textContent = Math.ceil(remaining / 1000) + 's';
+      const el = document.getElementById(`msg-${id}`);
+      if (pct < 30 && el) el.classList.add('burning');
+      if (remaining <= 0) {
+        clearInterval(burnIntervals[id]);
+        await supabase.from('messages').update({ burned: true }).eq('id', id);
+        triggerBurnOut(id);
+      }
+    }, 100);
+  }
+
+  function triggerBurnOut(id) {
+    clearInterval(burnIntervals[id]);
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) return;
+    el.classList.remove('burning'); el.classList.add('burned');
+    setTimeout(() => el?.remove(), 700);
+  }
+
+  window.sendReply = async function() {
+    if (!activeRoom) return showToast('Select a conversation first!');
+    const input = document.getElementById('reply-input');
+    const text = input.value.trim();
+    if (!text) return;
+    const burnDuration = parseInt(document.getElementById('reply-timer').value);
+    
+    await supabase.from('messages').insert({
+      room_id: activeRoom,
+      message_text: text,
+      sender: 'admin',
+      burn_duration: burnDuration,
+      sent_at: Date.now(),
+      opened_at: null,
+      burned: false
+    });
+    
+    input.value = '';
+    showToast('↩ Reply sent — locked for user');
+  };
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg; t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2500);
+  }
+
+  function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    checkAuth();
+    document.getElementById('pass')?.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+    document.getElementById('reply-input')?.addEventListener('keydown', e => { if (e.key === 'Enter') sendReply(); });
+  });
+</script>
+
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#06080a;--surf:#0d1117;--surf2:#161b22;--border:#21262d;--accent:#ff3c5f;--text:#e6edf3;--muted:#484f58;--green:#3dffa0;--amber:#f0a500;--gold:#ffd700}
+body{background:var(--bg);color:var(--text);font-family:'Space Mono',monospace;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+
+#login-panel{width:100%;max-width:380px;display:flex;flex-direction:column;animation:fadeIn .4s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+.login-card{background:var(--surf);border:1px solid var(--border);border-radius:16px;padding:36px 32px;display:flex;flex-direction:column;gap:20px}
+.login-logo{font-family:'Syne',sans-serif;font-weight:800;font-size:22px;text-align:center}.login-logo em{color:var(--accent);font-style:normal}
+.login-sub{font-size:11px;color:var(--muted);text-align:center;text-transform:uppercase;letter-spacing:1px;margin-top:-12px}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}
+.field input{background:var(--surf2);border:1px solid var(--border);color:var(--text);font-family:'Space Mono',monospace;font-size:13px;padding:12px 14px;border-radius:9px;outline:none}
+.field input:focus{border-color:var(--accent)}
+.login-btn{background:var(--accent);color:#fff;border:none;padding:13px;border-radius:9px;font-family:'Syne',sans-serif;font-weight:700;font-size:14px;cursor:pointer}
+.login-btn:hover{background:#e52248}
+#login-err{font-size:11px;color:var(--accent);text-align:center;min-height:16px}
+
+#admin-panel{width:100%;max-width:820px;height:600px;display:flex;flex-direction:column;border-radius:16px;overflow:hidden;border:1px solid var(--border)}
+.adm-topbar{background:var(--surf);border-bottom:1px solid var(--border);padding:12px 20px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+.adm-logo{font-family:'Syne',sans-serif;font-weight:800;font-size:16px}.adm-logo em{color:var(--accent);font-style:normal}
+.adm-badge{background:var(--accent);color:#fff;font-size:9px;font-weight:700;padding:2px 8px;border-radius:3px;text-transform:uppercase;letter-spacing:1px;margin-left:8px}
+.adm-right{display:flex;align-items:center;gap:10px}
+#admin-email{font-size:10px;color:var(--muted)}
+.logout-btn{background:var(--surf2);border:1px solid var(--border);color:var(--muted);font-family:'Space Mono',monospace;font-size:10px;padding:5px 10px;border-radius:6px;cursor:pointer}
+.logout-btn:hover{color:var(--text);border-color:var(--accent)}
+.adm-body{display:flex;flex:1;overflow:hidden}
+.sidebar{width:220px;flex-shrink:0;background:var(--surf);border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden}
+.sidebar-hdr{padding:12px 16px;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;border-bottom:1px solid var(--border);flex-shrink:0}
+#room-list{flex:1;overflow-y:auto;padding:8px}
+#room-list::-webkit-scrollbar{width:3px}#room-list::-webkit-scrollbar-thumb{background:var(--border)}
+#no-rooms{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);font-size:10px;text-align:center;padding:20px}
+.room-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;cursor:pointer;margin-bottom:4px}
+.room-item:hover{background:var(--surf2)}
+.room-item.active{background:var(--surf2);border:1px solid var(--border)}
+.room-avatar{width:34px;height:34px;border-radius:50%;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-family:'Syne',sans-serif;font-weight:800;font-size:13px}
+.room-info{flex:1;min-width:0}
+.room-name{font-size:12px;color:var(--text);font-weight:700}
+.room-time{font-size:9px;color:var(--muted);margin-top:2px}
+.chat-panel{flex:1;display:flex;flex-direction:column;overflow:hidden}
+#no-chat-selected{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:11px}
+#chat-area{flex:1;display:none;flex-direction:column;overflow:hidden}
+.chat-hdr{padding:12px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;flex-shrink:0;background:var(--surf)}
+.chat-avatar{width:30px;height:30px;border-radius:50%;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-family:'Syne',sans-serif;font-weight:800;font-size:12px}
+#chat-room-name{font-size:13px;font-weight:700;color:var(--text)}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px;background:var(--surf)}
+.message{display:flex;flex-direction:column;gap:5px;animation:slideIn .25s ease}
+@keyframes slideIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+.sent{align-items:flex-end}.received{align-items:flex-start}
+.bubble{max-width:78%;padding:10px 14px;border-radius:12px;font-size:13px;line-height:1.5;word-break:break-word}
+.sent-bubble{background:var(--green);color:#000;font-weight:700;border-bottom-right-radius:3px}
+.bubble.revealed{background:var(--surf2);border:1px solid var(--green);border-bottom-left-radius:3px}
+.locked-bubble{max-width:78%;background:var(--surf2);border:1.5px solid var(--gold);border-radius:12px;border-bottom-left-radius:3px;padding:14px 20px;display:flex;flex-direction:column;align-items:center;gap:5px;cursor:pointer}
+.locked-bubble:hover{border-color:var(--amber)}
+.lock-emoji{font-size:28px}
+.lock-label{font-family:'Syne',sans-serif;font-weight:700;font-size:11px;color:var(--gold);text-transform:uppercase;letter-spacing:1.5px}
+.lock-sub{font-size:9px;color:var(--muted)}
+.locked-bubble.unlocking{animation:unlockAnim .5s ease forwards}
+@keyframes unlockAnim{0%{transform:scale(1);opacity:1}100%{transform:scale(0.7);opacity:0;filter:blur(6px)}}
+@keyframes revealPop{0%{transform:scale(0.75);opacity:0}70%{transform:scale(1.03)}100%{transform:scale(1);opacity:1}}
+.meta{font-size:10px;color:var(--muted);padding:0 3px}
+.burn-bar-wrap{display:flex;align-items:center;gap:6px;max-width:78%;width:100%;font-size:11px}
+.burn-track{flex:1;height:3px;background:var(--border);border-radius:2px;overflow:hidden}
+.burn-fill{height:100%;background:linear-gradient(90deg,var(--green),var(--amber),var(--accent));transition:width .1s linear}
+.burn-time{font-size:10px;color:var(--muted);min-width:24px}
+.message.burning .bubble{animation:shake .15s infinite}
+@keyframes shake{0%,100%{transform:translateX(0)}33%{transform:translateX(-2px)}66%{transform:translateX(2px)}}
+.message.burned{animation:burnOut .7s forwards}
+@keyframes burnOut{0%{opacity:1}60%{opacity:.2}100%{opacity:0;max-height:0;margin:0;padding:0}}
+.reply-area{background:var(--surf);border-top:1px solid var(--border);padding:12px 16px;display:flex;flex-direction:column;gap:8px;flex-shrink:0}
+.reply-timer-row{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted)}
+.reply-timer-row label{text-transform:uppercase;letter-spacing:.8px}
+select{flex:1;background:var(--surf2);border:1px solid var(--border);color:var(--text);font-family:'Space Mono',monospace;font-size:11px;padding:5px 8px;border-radius:7px;outline:none}
+select:focus{border-color:var(--green)}
+.reply-row{display:flex;gap:10px;align-items:center}
+#reply-input{flex:1;background:var(--surf2);border:1px solid var(--border);color:var(--text);font-family:'Space Mono',monospace;font-size:13px;padding:10px 13px;border-radius:9px;outline:none}
+#reply-input:focus{border-color:var(--green)}
+.reply-btn{background:var(--green);color:#000;border:none;padding:10px 16px;border-radius:9px;font-family:'Syne',sans-serif;font-weight:700;font-size:13px;cursor:pointer}
+.reply-btn:hover{background:#2de08a}
+.toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(16px);background:var(--surf2);border:1px solid var(--border);color:var(--text);font-size:12px;padding:10px 20px;border-radius:20px;opacity:0;transition:all .3s;z-index:9999}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+
+<div id="login-panel">
+  <div class="login-card">
+    <div class="login-logo">Vanish<em>Msg</em></div>
+    <div class="login-sub">Admin Access Only</div>
+    <div class="field"><label>Email</label><input type="email" id="email" placeholder="admin@email.com"></div>
+    <div class="field"><label>Password</label><input type="password" id="pass" placeholder="••••••••"></div>
+    <div id="login-err"></div>
+    <button class="login-btn" onclick="doLogin()">Login →</button>
+  </div>
+</div>
+
+<div id="admin-panel" style="display:none;">
+  <div class="adm-topbar">
+    <div><span class="adm-logo">Vanish<em>Msg</em></span><span class="adm-badge">Admin</span></div>
+    <div class="adm-right">
+      <span id="admin-email"></span>
+      <button class="logout-btn" onclick="doLogout()">Logout</button>
+    </div>
+  </div>
+  <div class="adm-body">
+    <div class="sidebar">
+      <div class="sidebar-hdr">💬 Conversations</div>
+      <div id="room-list"></div>
+      <div id="no-rooms" style="display:flex;">
+        <div style="font-size:28px">📭</div>
+        <div>No messages yet.</div>
+        <div style="font-size:9px">Waiting for users...</div>
+      </div>
+    </div>
+    <div class="chat-panel">
+      <div id="no-chat-selected">
+        <div style="font-size:36px">👈</div>
+        <div>Select a conversation</div>
+        <div style="font-size:10px;margin-top:4px;">from the sidebar to start</div>
+      </div>
+      <div id="chat-area">
+        <div class="chat-hdr">
+          <div class="chat-avatar" id="chat-avatar">U</div>
+          <div id="chat-room-name">User</div>
+        </div>
+        <div id="chat"></div>
+        <div class="reply-area">
+          <div class="reply-timer-row">
+            <label>⏳ Burns in</label>
+            <select id="reply-timer">
+              <option value="5" selected>5 seconds</option>
+              <option value="10">10 seconds</option>
+              <option value="20">20 seconds</option>
+              <option value="30">30 seconds</option>
+            </select>
+          </div>
+          <div class="reply-row">
+            <input type="text" id="reply-input" placeholder="Reply… sent locked 🔒" maxlength="300">
+            <button class="reply-btn" onclick="sendReply()">Reply ↩</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+</body>
+</html>
